@@ -1,0 +1,16 @@
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "18081:80"
+  cache:
+    image: redis:alpine
+    ports:
+      - "16379:6379"
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: wcg_test_password
+      POSTGRES_DB: wcg
+    ports:
+      - "15432:5432"
