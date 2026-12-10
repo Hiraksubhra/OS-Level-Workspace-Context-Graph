@@ -19,7 +19,7 @@ class Collector(Protocol[T_co]):
         ...
 
 
-def run_collector(collector: Collector[T_co], warnings: list[str]) -> T_co | None:
+def run_collector[T_co](collector: Collector[T_co], warnings: list[str]) -> T_co | None:
     """Run `collector`, recording a warning and returning `None` if it fails."""
     try:
         return collector.collect()

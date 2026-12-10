@@ -10,7 +10,15 @@ requires-python = ">=3.12,<3.13"
 dependencies = ["psutil>=5.9", "docker>=7.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-cov", "pytest-benchmark", "ruff", "mypy", "matplotlib"]
+dev = [
+    "pytest>=8",
+    "pytest-cov",
+    "pytest-benchmark",
+    "ruff",
+    "mypy",
+    "matplotlib",
+    "types-psutil",
+]
 
 [project.scripts]
 wcg = "wcg.cli:main"

@@ -50,7 +50,8 @@ def read_proc_cwd(
             return None
 
     try:
-        return psutil.Process(pid).cwd()
+        raw_cwd = psutil.Process(pid).cwd()
+        return raw_cwd if isinstance(raw_cwd, str) else None
     except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
         return None
 
