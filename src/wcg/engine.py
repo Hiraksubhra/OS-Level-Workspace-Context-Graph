@@ -1,0 +1,226 @@
+"""Core orchestration engine for capturing and switching workspaces."""
+
+from __future__ import annotations
+
+import dataclasses
+import pathlib
+import warnings as py_warnings
+from collections.abc import Sequence
+
+from wcg.capture.base import Collector, run_collector
+from wcg.capture.containers import ContainerCollector
+from wcg.capture.git_state import GitCollector
+from wcg.capture.terminal import TerminalCollector
+from wcg.config import WcgConfig
+from wcg.errors import PartialRestoreWarning, RestoreError
+from wcg.ipc.client import IpcClient
+from wcg.models import ContainerState, TerminalState, WorkspaceSnapshot
+from wcg.restore.containers import ContainerRestorer
+from wcg.restore.git_state import GitRestorer
+from wcg.restore.planner import RestorePlan, RestorePlanner
+from wcg.restore.terminal import TerminalRestorer
+from wcg.store.db import Database
+from wcg.store.repository import SnapshotRepository, WorkspaceSummary
+from wcg.util.timing import StageTimer
+
+
+@dataclasses.dataclass(slots=True)
+class SnapshotResult:
+    """Outcome of capturing and storing a workspace snapshot."""
+
+    snapshot: WorkspaceSnapshot
+    stages_ms: dict[str, float]
+    total_ms: float
+
+
+@dataclasses.dataclass(slots=True)
+class SwitchResult:
+    """Outcome of switching to a stored workspace snapshot."""
+
+    workspace: str
+    version: int
+    plan: RestorePlan
+    stages_ms: dict[str, float]
+    total_ms: float
+    warnings: list[str]
+    partial: bool
+
+
+@dataclasses.dataclass(slots=True)
+class StatusResult:
+    """Current workspace store and IPC daemon status."""
+
+    workspaces: list[WorkspaceSummary]
+    active_workspace: str | None
+    ipc_running: bool
+
+
+class WorkspaceEngine:
+    """Coordinates capture, planning, hibernation, restoration, and persistence."""
+
+    def __init__(
+        self,
+        config: WcgConfig | None = None,
+        *,
+        terminal_collector: Collector[list[TerminalState]] | None = None,
+        container_collector: Collector[list[ContainerState]] | None = None,
+        planner: RestorePlanner | None = None,
+        container_restorer: ContainerRestorer | None = None,
+        git_restorer: GitRestorer | None = None,
+        terminal_restorer: TerminalRestorer | None = None,
+    ) -> None:
+        self.config = config or WcgConfig.from_env()
+        self.db = Database(self.config.db_path, busy_timeout_ms=self.config.db_busy_timeout_ms)
+        self.db.initialize()
+        self.repo = SnapshotRepository(self.db)
+
+        self._terminal_collector: Collector[list[TerminalState]] = (
+            terminal_collector or TerminalCollector()
+        )
+        self._container_collector: Collector[list[ContainerState]] = (
+            container_collector or ContainerCollector()
+        )
+        self._planner = planner or RestorePlanner()
+        self._container_restorer = container_restorer or ContainerRestorer()
+        self._git_restorer = git_restorer or GitRestorer()
+        self._terminal_restorer = terminal_restorer or TerminalRestorer()
+
+    def snapshot(
+        self,
+        workspace: str,
+        *,
+        extra_cwds: Sequence[pathlib.Path | str] = (),
+        include_docker: bool = True,
+        include_cwd_fallback: bool = True,
+        set_active: bool = True,
+    ) -> SnapshotResult:
+        """Capture current workspace state and persist a new snapshot version."""
+        timer = StageTimer()
+        collected_warnings: list[str] = []
+
+        with timer.stage("terminals"):
+            terminals = run_collector(self._terminal_collector, collected_warnings) or []
+
+        with timer.stage("git"):
+            git_paths: list[pathlib.Path | str] = [t.cwd for t in terminals if t.cwd]
+            git_paths.extend(extra_cwds)
+            if not git_paths and include_cwd_fallback:
+                git_paths.append(pathlib.Path.cwd())
+            git_repos = run_collector(GitCollector(git_paths), collected_warnings) or []
+
+        containers: list[ContainerState] = []
+        if include_docker:
+            with timer.stage("containers"):
+                containers = run_collector(self._container_collector, collected_warnings) or []
+
+        snap = WorkspaceSnapshot(
+            workspace=workspace,
+            terminals=terminals,
+            git_repos=git_repos,
+            containers=containers,
+            warnings=collected_warnings,
+        )
+        with timer.stage("store"):
+            persisted = self.repo.save_snapshot(snap, set_active=set_active)
+
+        return SnapshotResult(
+            snapshot=persisted,
+            stages_ms=dict(timer.stages),
+            total_ms=timer.total_ms,
+        )
+
+    def switch(
+        self,
+        workspace: str,
+        *,
+        version: int | None = None,
+        include_docker: bool = True,
+        restore_terminals: bool = True,
+    ) -> SwitchResult:
+        """Restore a stored workspace snapshot, hibernating outgoing containers first."""
+        target = self.repo.load_snapshot(workspace, version=version)
+        if target is None:
+            ver_msg = f" version {version}" if version is not None else ""
+            raise RestoreError(
+                "store", f"Snapshot not found for workspace '{workspace}'{ver_msg}"
+            )
+
+        timer = StageTimer()
+        all_warnings: list[str] = []
+
+        with timer.stage("inspect"):
+            current_terminals = run_collector(self._terminal_collector, all_warnings) or []
+            outgoing_containers: list[ContainerState] = []
+            active_ws = self.repo.get_active_workspace()
+            if include_docker and active_ws and active_ws != workspace:
+                outgoing_snap = self.repo.load_snapshot(active_ws)
+                if outgoing_snap is not None:
+                    outgoing_containers = list(outgoing_snap.containers)
+
+            current_containers: list[ContainerState] = []
+            if include_docker:
+                docker_warnings: list[str] = []
+                current_containers = (
+                    run_collector(self._container_collector, docker_warnings) or []
+                )
+                if target.containers or outgoing_containers:
+                    all_warnings.extend(docker_warnings)
+
+        with timer.stage("plan"):
+            plan = self._planner.build_plan(
+                target,
+                current_containers=current_containers,
+                current_terminals=current_terminals,
+                outgoing_containers=outgoing_containers,
+            )
+
+        if plan.has_conflicts:
+            summary = "; ".join(
+                f"{c.container_name} port {c.host_port}/{c.protocol} "
+                f"conflicts with {c.conflict_with}"
+                for c in plan.conflicts
+            )
+            raise RestoreError("planner", f"Restore aborted due to port conflict(s): {summary}")
+
+        all_warnings.extend(plan.warnings)
+
+        if include_docker:
+            with timer.stage("containers"):
+                c_res = self._container_restorer.apply(plan.actions)
+                all_warnings.extend(c_res.warnings)
+
+        with timer.stage("git"):
+            g_res = self._git_restorer.apply(plan.actions)
+            all_warnings.extend(g_res.warnings)
+
+        if restore_terminals:
+            with timer.stage("terminals"):
+                t_res = self._terminal_restorer.apply(plan.actions)
+                all_warnings.extend(t_res.warnings)
+
+        with timer.stage("store"):
+            self.repo.set_active_workspace(workspace)
+
+        for msg in all_warnings:
+            py_warnings.warn(msg, PartialRestoreWarning, stacklevel=2)
+
+        return SwitchResult(
+            workspace=workspace,
+            version=target.version,
+            plan=plan,
+            stages_ms=dict(timer.stages),
+            total_ms=timer.total_ms,
+            warnings=all_warnings,
+            partial=bool(all_warnings),
+        )
+
+    def status(self) -> StatusResult:
+        """Return stored workspace summaries and IPC daemon reachability."""
+        workspaces = self.repo.list_workspaces()
+        active = self.repo.get_active_workspace()
+        ipc_running = IpcClient(self.config.socket_path, timeout_s=0.3).ping()
+        return StatusResult(
+            workspaces=workspaces,
+            active_workspace=active,
+            ipc_running=ipc_running,
+        )

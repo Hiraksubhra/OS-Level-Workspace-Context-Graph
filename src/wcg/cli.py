@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
+import pathlib
+import sys
 from collections.abc import Sequence
 
 from wcg import __version__
+from wcg.config import WcgConfig
+from wcg.engine import WorkspaceEngine
+from wcg.errors import WcgError
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_PARTIAL = 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -19,23 +30,129 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
+    parser.add_argument(
+        "--db",
+        type=pathlib.Path,
+        default=None,
+        help="Override SQLite database path.",
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     snap = subparsers.add_parser("snapshot", help="Capture the current workspace state.")
     snap.add_argument("workspace", help="Name of the workspace to snapshot.")
+    snap.add_argument(
+        "--cwd",
+        action="append",
+        default=[],
+        help="Additional directory to inspect for Git state (repeatable).",
+    )
+    snap.add_argument(
+        "--no-docker",
+        action="store_true",
+        help="Skip Docker container capture.",
+    )
 
     switch = subparsers.add_parser("switch", help="Switch to a stored workspace snapshot.")
     switch.add_argument("workspace", help="Name of the target workspace.")
+    switch.add_argument(
+        "--version",
+        dest="snapshot_version",
+        type=int,
+        default=None,
+        help="Restore a specific snapshot version instead of the latest.",
+    )
+    switch.add_argument(
+        "--no-docker",
+        action="store_true",
+        help="Skip Docker container pause/unpause/start actions.",
+    )
+    switch.add_argument(
+        "--no-terminals",
+        action="store_true",
+        help="Skip launching terminal windows.",
+    )
 
-    subparsers.add_parser("status", help="Show tracked workspaces and daemon status.")
+    status = subparsers.add_parser("status", help="Show tracked workspaces and daemon status.")
+    status.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Output status as JSON.",
+    )
 
     return parser
+
+
+def _make_config(db_override: pathlib.Path | None) -> WcgConfig:
+    cfg = WcgConfig.from_env()
+    if db_override is not None:
+        return dataclasses.replace(cfg, db_path=db_override)
+    return cfg
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    print(f"wcg {args.command}: not yet implemented")
-    return 0
+    config = _make_config(args.db)
+    engine = WorkspaceEngine(config)
+
+    try:
+        if args.command == "snapshot":
+            res = engine.snapshot(
+                args.workspace,
+                extra_cwds=args.cwd,
+                include_docker=not args.no_docker,
+            )
+            snap = res.snapshot
+            print(
+                f"Saved snapshot '{snap.workspace}' v{snap.version} "
+                f"(terminals={len(snap.terminals)}, git={len(snap.git_repos)}, "
+                f"containers={len(snap.containers)}) in {res.total_ms:.1f} ms"
+            )
+            for warn in snap.warnings:
+                print(f"warning: {warn}", file=sys.stderr)
+            return EXIT_OK
+
+        if args.command == "switch":
+            sw_res = engine.switch(
+                args.workspace,
+                version=args.snapshot_version,
+                include_docker=not args.no_docker,
+                restore_terminals=not args.no_terminals,
+            )
+            print(
+                f"Switched to '{sw_res.workspace}' v{sw_res.version} "
+                f"({len(sw_res.plan.actions)} actions) in {sw_res.total_ms:.1f} ms"
+            )
+            for warn in sw_res.warnings:
+                print(f"warning: {warn}", file=sys.stderr)
+            return EXIT_PARTIAL if sw_res.partial else EXIT_OK
+
+        if args.command == "status":
+            st = engine.status()
+            if args.as_json:
+                payload = {
+                    "active_workspace": st.active_workspace,
+                    "ipc_running": st.ipc_running,
+                    "workspaces": [dataclasses.asdict(w) for w in st.workspaces],
+                }
+                print(json.dumps(payload, indent=2))
+            else:
+                daemon_state = "running" if st.ipc_running else "stopped"
+                print(f"IPC daemon: {daemon_state}")
+                if not st.workspaces:
+                    print("No workspaces captured yet.")
+                for ws in st.workspaces:
+                    marker = "*" if ws.active else " "
+                    print(
+                        f"{marker} {ws.name} (v{ws.latest_version}, "
+                        f"snapshots={ws.snapshot_count}, updated={ws.updated_at})"
+                    )
+            return EXIT_OK
+    except WcgError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    return EXIT_OK
