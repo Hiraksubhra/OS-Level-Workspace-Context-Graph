@@ -30,6 +30,7 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src", "."]
 markers = [
     "docker: needs a running Docker daemon",
     "slow: long-running test",
