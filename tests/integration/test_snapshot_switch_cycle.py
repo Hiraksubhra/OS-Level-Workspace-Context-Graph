@@ -48,11 +48,15 @@ def test_snapshot_switch_and_switch_back_cycle(tmp_path: pathlib.Path) -> None:
         opened_terminals.append(cwd)
         return True
 
-    config = WcgConfig(db_path=tmp_path / "cycle.db")
+    config = WcgConfig(
+        db_path=tmp_path / "cycle.db",
+        audit_log_path=tmp_path / "cycle_events.jsonl",
+    )
     engine = WorkspaceEngine(
         config,
         terminal_collector=term_collector,
         terminal_restorer=TerminalRestorer(launcher=fake_launcher),
+        history_paths=[tmp_path / "no_hist"],
     )
 
     # 1. Capture Workspace A (terminal cwd, feat/alpha + dirty files, plus branch-switch repo).

@@ -4,15 +4,25 @@ from __future__ import annotations
 
 import dataclasses
 import pathlib
+import time
 import warnings as py_warnings
 from collections.abc import Sequence
 
+from wcg.audit.events import (
+    OP_SNAPSHOT,
+    OP_SWITCH,
+    STATUS_ERROR,
+    STATUS_OK,
+    STATUS_PARTIAL,
+    AuditEvent,
+)
+from wcg.audit.sinks import AuditLogger, SqliteAuditSink
 from wcg.capture.base import Collector, run_collector
 from wcg.capture.containers import ContainerCollector
 from wcg.capture.git_state import GitCollector
 from wcg.capture.terminal import TerminalCollector
 from wcg.config import WcgConfig
-from wcg.errors import PartialRestoreWarning, RestoreError
+from wcg.errors import PartialRestoreWarning, RestoreError, WcgError
 from wcg.ipc.client import IpcClient
 from wcg.models import ContainerState, TerminalState, WorkspaceSnapshot
 from wcg.restore.containers import ContainerRestorer
@@ -21,6 +31,11 @@ from wcg.restore.planner import RestorePlan, RestorePlanner
 from wcg.restore.terminal import TerminalRestorer
 from wcg.store.db import Database
 from wcg.store.repository import SnapshotRepository, WorkspaceSummary
+from wcg.summary.where_left_off import (
+    build_where_left_off,
+    collect_git_diff,
+    read_recent_shell_history,
+)
 from wcg.util.timing import StageTimer
 
 
@@ -44,6 +59,7 @@ class SwitchResult:
     total_ms: float
     warnings: list[str]
     partial: bool
+    summary: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass(slots=True)
@@ -68,11 +84,17 @@ class WorkspaceEngine:
         container_restorer: ContainerRestorer | None = None,
         git_restorer: GitRestorer | None = None,
         terminal_restorer: TerminalRestorer | None = None,
+        audit_enabled: bool = True,
+        audit_logger: AuditLogger | None = None,
+        history_paths: Sequence[pathlib.Path] | None = None,
     ) -> None:
         self.config = config or WcgConfig.from_env()
         self.db = Database(self.config.db_path, busy_timeout_ms=self.config.db_busy_timeout_ms)
         self.db.initialize()
         self.repo = SnapshotRepository(self.db)
+        self.audit = audit_logger or AuditLogger.default(
+            self.db, self.config.audit_log_path, enabled=audit_enabled
+        )
 
         self._terminal_collector: Collector[list[TerminalState]] = (
             terminal_collector or TerminalCollector()
@@ -84,6 +106,7 @@ class WorkspaceEngine:
         self._container_restorer = container_restorer or ContainerRestorer()
         self._git_restorer = git_restorer or GitRestorer()
         self._terminal_restorer = terminal_restorer or TerminalRestorer()
+        self._history_paths = list(history_paths) if history_paths is not None else None
 
     def snapshot(
         self,
@@ -97,32 +120,65 @@ class WorkspaceEngine:
         """Capture current workspace state and persist a new snapshot version."""
         timer = StageTimer()
         collected_warnings: list[str] = []
+        t0 = time.perf_counter_ns()
 
-        with timer.stage("terminals"):
-            terminals = run_collector(self._terminal_collector, collected_warnings) or []
+        try:
+            with timer.stage("terminals"):
+                terminals = run_collector(self._terminal_collector, collected_warnings) or []
 
-        with timer.stage("git"):
-            git_paths: list[pathlib.Path | str] = [t.cwd for t in terminals if t.cwd]
-            git_paths.extend(extra_cwds)
-            if not git_paths and include_cwd_fallback:
-                git_paths.append(pathlib.Path.cwd())
-            git_repos = run_collector(GitCollector(git_paths), collected_warnings) or []
+            with timer.stage("git"):
+                git_paths: list[pathlib.Path | str] = [t.cwd for t in terminals if t.cwd]
+                git_paths.extend(extra_cwds)
+                if not git_paths and include_cwd_fallback:
+                    git_paths.append(pathlib.Path.cwd())
+                git_repos = run_collector(GitCollector(git_paths), collected_warnings) or []
 
-        containers: list[ContainerState] = []
-        if include_docker:
-            with timer.stage("containers"):
-                containers = run_collector(self._container_collector, collected_warnings) or []
+            containers: list[ContainerState] = []
+            if include_docker:
+                with timer.stage("containers"):
+                    containers = run_collector(self._container_collector, collected_warnings) or []
 
-        snap = WorkspaceSnapshot(
-            workspace=workspace,
-            terminals=terminals,
-            git_repos=git_repos,
-            containers=containers,
-            warnings=collected_warnings,
+            snap = WorkspaceSnapshot(
+                workspace=workspace,
+                terminals=terminals,
+                git_repos=git_repos,
+                containers=containers,
+                warnings=collected_warnings,
+            )
+            with timer.stage("store"):
+                persisted = self.repo.save_snapshot(snap, set_active=set_active)
+        except WcgError as exc:
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+            self.audit.emit(
+                AuditEvent(
+                    operation=OP_SNAPSHOT,
+                    status=STATUS_ERROR,
+                    latency_ms=elapsed_ms,
+                    workspace=workspace,
+                    stages_ms=dict(timer.stages),
+                    warnings=collected_warnings,
+                    detail={"error": str(exc)},
+                )
+            )
+            raise
+
+        status = STATUS_PARTIAL if collected_warnings else STATUS_OK
+        self.audit.emit(
+            AuditEvent(
+                operation=OP_SNAPSHOT,
+                status=status,
+                latency_ms=timer.total_ms,
+                workspace=workspace,
+                stages_ms=dict(timer.stages),
+                warnings=collected_warnings,
+                detail={
+                    "version": persisted.version,
+                    "terminals": len(persisted.terminals),
+                    "git_repos": len(persisted.git_repos),
+                    "containers": len(persisted.containers),
+                },
+            )
         )
-        with timer.stage("store"):
-            persisted = self.repo.save_snapshot(snap, set_active=set_active)
-
         return SnapshotResult(
             snapshot=persisted,
             stages_ms=dict(timer.stages),
@@ -138,72 +194,114 @@ class WorkspaceEngine:
         restore_terminals: bool = True,
     ) -> SwitchResult:
         """Restore a stored workspace snapshot, hibernating outgoing containers first."""
-        target = self.repo.load_snapshot(workspace, version=version)
-        if target is None:
-            ver_msg = f" version {version}" if version is not None else ""
-            raise RestoreError(
-                "store", f"Snapshot not found for workspace '{workspace}'{ver_msg}"
-            )
-
         timer = StageTimer()
         all_warnings: list[str] = []
+        t0 = time.perf_counter_ns()
 
-        with timer.stage("inspect"):
-            current_terminals = run_collector(self._terminal_collector, all_warnings) or []
-            outgoing_containers: list[ContainerState] = []
-            active_ws = self.repo.get_active_workspace()
-            if include_docker and active_ws and active_ws != workspace:
-                outgoing_snap = self.repo.load_snapshot(active_ws)
-                if outgoing_snap is not None:
-                    outgoing_containers = list(outgoing_snap.containers)
-
-            current_containers: list[ContainerState] = []
-            if include_docker:
-                docker_warnings: list[str] = []
-                current_containers = (
-                    run_collector(self._container_collector, docker_warnings) or []
+        try:
+            target = self.repo.load_snapshot(workspace, version=version)
+            if target is None:
+                ver_msg = f" version {version}" if version is not None else ""
+                raise RestoreError(
+                    "store", f"Snapshot not found for workspace '{workspace}'{ver_msg}"
                 )
-                if target.containers or outgoing_containers:
-                    all_warnings.extend(docker_warnings)
 
-        with timer.stage("plan"):
-            plan = self._planner.build_plan(
-                target,
-                current_containers=current_containers,
-                current_terminals=current_terminals,
-                outgoing_containers=outgoing_containers,
+            with timer.stage("inspect"):
+                current_terminals = run_collector(self._terminal_collector, all_warnings) or []
+                outgoing_containers: list[ContainerState] = []
+                active_ws = self.repo.get_active_workspace()
+                if include_docker and active_ws and active_ws != workspace:
+                    outgoing_snap = self.repo.load_snapshot(active_ws)
+                    if outgoing_snap is not None:
+                        outgoing_containers = list(outgoing_snap.containers)
+
+                current_containers: list[ContainerState] = []
+                if include_docker:
+                    docker_warnings: list[str] = []
+                    current_containers = (
+                        run_collector(self._container_collector, docker_warnings) or []
+                    )
+                    if target.containers or outgoing_containers:
+                        all_warnings.extend(docker_warnings)
+
+            with timer.stage("plan"):
+                plan = self._planner.build_plan(
+                    target,
+                    current_containers=current_containers,
+                    current_terminals=current_terminals,
+                    outgoing_containers=outgoing_containers,
+                )
+
+            if plan.has_conflicts:
+                summary = "; ".join(
+                    f"{c.container_name} port {c.host_port}/{c.protocol} "
+                    f"conflicts with {c.conflict_with}"
+                    for c in plan.conflicts
+                )
+                raise RestoreError(
+                    "planner", f"Restore aborted due to port conflict(s): {summary}"
+                )
+
+            all_warnings.extend(plan.warnings)
+
+            if include_docker:
+                with timer.stage("containers"):
+                    c_res = self._container_restorer.apply(plan.actions)
+                    all_warnings.extend(c_res.warnings)
+
+            with timer.stage("git"):
+                g_res = self._git_restorer.apply(plan.actions)
+                all_warnings.extend(g_res.warnings)
+
+            if restore_terminals:
+                with timer.stage("terminals"):
+                    t_res = self._terminal_restorer.apply(plan.actions)
+                    all_warnings.extend(t_res.warnings)
+
+            with timer.stage("store"):
+                self.repo.set_active_workspace(workspace)
+
+            with timer.stage("summary"):
+                git_diff = ""
+                for gr in target.git_repos:
+                    diff_chunk = collect_git_diff(gr.repo_root)
+                    if diff_chunk:
+                        git_diff = diff_chunk
+                        break
+                shell_hist = read_recent_shell_history(history_paths=self._history_paths)
+                summary_bullets = build_where_left_off(
+                    git_diff, shell_hist, snapshot=target
+                )
+        except WcgError as exc:
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+            self.audit.emit(
+                AuditEvent(
+                    operation=OP_SWITCH,
+                    status=STATUS_ERROR,
+                    latency_ms=elapsed_ms,
+                    workspace=workspace,
+                    stages_ms=dict(timer.stages),
+                    warnings=all_warnings,
+                    detail={"error": str(exc)},
+                )
             )
+            raise
 
-        if plan.has_conflicts:
-            summary = "; ".join(
-                f"{c.container_name} port {c.host_port}/{c.protocol} "
-                f"conflicts with {c.conflict_with}"
-                for c in plan.conflicts
-            )
-            raise RestoreError("planner", f"Restore aborted due to port conflict(s): {summary}")
-
-        all_warnings.extend(plan.warnings)
-
-        if include_docker:
-            with timer.stage("containers"):
-                c_res = self._container_restorer.apply(plan.actions)
-                all_warnings.extend(c_res.warnings)
-
-        with timer.stage("git"):
-            g_res = self._git_restorer.apply(plan.actions)
-            all_warnings.extend(g_res.warnings)
-
-        if restore_terminals:
-            with timer.stage("terminals"):
-                t_res = self._terminal_restorer.apply(plan.actions)
-                all_warnings.extend(t_res.warnings)
-
-        with timer.stage("store"):
-            self.repo.set_active_workspace(workspace)
-
+        partial = bool(all_warnings)
         for msg in all_warnings:
             py_warnings.warn(msg, PartialRestoreWarning, stacklevel=2)
 
+        self.audit.emit(
+            AuditEvent(
+                operation=OP_SWITCH,
+                status=STATUS_PARTIAL if partial else STATUS_OK,
+                latency_ms=timer.total_ms,
+                workspace=workspace,
+                stages_ms=dict(timer.stages),
+                warnings=all_warnings,
+                detail={"version": target.version, "actions": len(plan.actions)},
+            )
+        )
         return SwitchResult(
             workspace=workspace,
             version=target.version,
@@ -211,7 +309,8 @@ class WorkspaceEngine:
             stages_ms=dict(timer.stages),
             total_ms=timer.total_ms,
             warnings=all_warnings,
-            partial=bool(all_warnings),
+            partial=partial,
+            summary=summary_bullets,
         )
 
     def status(self) -> StatusResult:
@@ -224,3 +323,9 @@ class WorkspaceEngine:
             active_workspace=active,
             ipc_running=ipc_running,
         )
+
+    def events(
+        self, *, workspace: str | None = None, limit: int = 50
+    ) -> list[AuditEvent]:
+        """Query stored audit events from SQLite."""
+        return SqliteAuditSink(self.db).query(workspace=workspace, limit=limit)

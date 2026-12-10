@@ -23,9 +23,12 @@ def test_help_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_cli_snapshot_status_and_missing_switch(
-    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_path = tmp_path / "cli.db"
+    monkeypatch.setenv("WCG_AUDIT_LOG_PATH", str(tmp_path / "events.jsonl"))
     repo_dir = make_sample_repo(tmp_path / "repo", branch="main", with_dirty_files=False)
 
     rc_snap = main(
@@ -40,6 +43,12 @@ def test_cli_snapshot_status_and_missing_switch(
     assert payload["active_workspace"] == "demo"
     assert len(payload["workspaces"]) == 1
     assert payload["workspaces"][0]["name"] == "demo"
+
+    rc_logs = main(["--db", str(db_path), "logs", "--json"])
+    assert rc_logs == EXIT_OK
+    events = json.loads(capsys.readouterr().out)
+    assert len(events) == 1
+    assert events[0]["operation"] == "snapshot"
 
     rc_missing = main(["--db", str(db_path), "switch", "does-not-exist", "--no-docker"])
     assert rc_missing == EXIT_ERROR

@@ -36,6 +36,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override SQLite database path.",
     )
+    parser.add_argument(
+        "--no-audit",
+        action="store_true",
+        help="Disable audit event logging for this invocation.",
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -81,6 +86,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output status as JSON.",
     )
 
+    logs = subparsers.add_parser("logs", help="Inspect recorded audit events.")
+    logs.add_argument("--workspace", default=None, help="Filter events by workspace name.")
+    logs.add_argument("--limit", type=int, default=20, help="Maximum events to display.")
+    logs.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Output events as JSON.",
+    )
+
     return parser
 
 
@@ -96,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = _make_config(args.db)
-    engine = WorkspaceEngine(config)
+    engine = WorkspaceEngine(config, audit_enabled=not args.no_audit)
 
     try:
         if args.command == "snapshot":
@@ -126,6 +141,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Switched to '{sw_res.workspace}' v{sw_res.version} "
                 f"({len(sw_res.plan.actions)} actions) in {sw_res.total_ms:.1f} ms"
             )
+            if sw_res.summary:
+                print("Where You Left Off:")
+                for bullet in sw_res.summary:
+                    print(f"  - {bullet}")
             for warn in sw_res.warnings:
                 print(f"warning: {warn}", file=sys.stderr)
             return EXIT_PARTIAL if sw_res.partial else EXIT_OK
@@ -149,6 +168,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(
                         f"{marker} {ws.name} (v{ws.latest_version}, "
                         f"snapshots={ws.snapshot_count}, updated={ws.updated_at})"
+                    )
+            return EXIT_OK
+
+        if args.command == "logs":
+            events = engine.events(workspace=args.workspace, limit=args.limit)
+            if args.as_json:
+                print(json.dumps([e.to_dict() for e in events], indent=2))
+            else:
+                if not events:
+                    print("No audit events recorded.")
+                for ev in events:
+                    ws_label = ev.workspace or "-"
+                    print(
+                        f"{ev.ts} [{ev.status}] {ev.operation} ws={ws_label} "
+                        f"{ev.latency_ms:.1f}ms warnings={len(ev.warnings)}"
                     )
             return EXIT_OK
     except WcgError as exc:
