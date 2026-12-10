@@ -22,11 +22,16 @@ from wcg.util.proc import (
 def test_read_spawned_subprocess_cwd_and_cmdline(tmp_path: pathlib.Path) -> None:
     workdir = tmp_path / "spawn_dir"
     workdir.mkdir()
+    python_exe = getattr(sys, "_base_executable", sys.executable)
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(10)"],
+        [python_exe, "-c", "import time; print('ready', flush=True); time.sleep(10)"],
         cwd=str(workdir),
+        stdout=subprocess.PIPE,
+        text=True,
     )
     try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
         cwd = read_proc_cwd(proc.pid)
         cmdline = read_proc_cmdline(proc.pid)
         assert cwd is not None
@@ -34,6 +39,8 @@ def test_read_spawned_subprocess_cwd_and_cmdline(tmp_path: pathlib.Path) -> None
         assert len(cmdline) >= 2
         assert "time.sleep" in " ".join(cmdline)
     finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
         proc.terminate()
         proc.wait(timeout=5)
 
