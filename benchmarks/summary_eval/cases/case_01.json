@@ -1,0 +1,14 @@
+{
+  "id": "case_01",
+  "description": "Auth bugfix with uncommitted function and test run",
+  "git_diff": "diff --git a/src/auth/tokens.py b/src/auth/tokens.py\n--- a/src/auth/tokens.py\n+++ b/src/auth/tokens.py\n@@ -12,4 +12,7 @@\n+def verify_refresh_token(token: str) -> bool:\n+    if not token:\n+        return False\n+    return token.startswith('rt_')\n",
+  "shell_history": [
+    "git checkout -b fix/refresh-token",
+    "pytest tests/test_auth.py -k refresh"
+  ],
+  "expected_points": [
+    "Edited src/auth/tokens.py (verify_refresh_token)",
+    "Ran targeted pytest refresh token test",
+    "On branch fix/refresh-token"
+  ]
+}

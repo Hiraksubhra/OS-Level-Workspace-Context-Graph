@@ -1,0 +1,13 @@
+{
+  "id": "case_03",
+  "description": "Clean working tree after container restart",
+  "git_diff": "",
+  "shell_history": [
+    "docker compose up -d",
+    "curl -s http://localhost:8080/health"
+  ],
+  "expected_points": [
+    "Working tree clean (no uncommitted diff)",
+    "Started containers and checked health endpoint"
+  ]
+}

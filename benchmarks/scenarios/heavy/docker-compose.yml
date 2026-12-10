@@ -1,0 +1,29 @@
+services:
+  web1:
+    image: nginx:alpine
+    ports: ["18281:80"]
+  web2:
+    image: nginx:alpine
+    ports: ["18282:80"]
+  web3:
+    image: nginx:alpine
+    ports: ["18283:80"]
+  cache1:
+    image: redis:alpine
+    ports: ["16581:6379"]
+  cache2:
+    image: redis:alpine
+    ports: ["16582:6379"]
+  cache3:
+    image: redis:alpine
+    ports: ["16583:6379"]
+  db1:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: wcg_bench_password
+    ports: ["15631:5432"]
+  db2:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: wcg_bench_password
+    ports: ["15632:5432"]

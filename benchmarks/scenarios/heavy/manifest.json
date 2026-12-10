@@ -1,0 +1,28 @@
+{
+  "scenario": "heavy",
+  "base_dir": "/tmp/wcg-bench/heavy",
+  "terminals": [
+    "/tmp/wcg-bench/heavy/repo-1",
+    "/tmp/wcg-bench/heavy/repo-1/pkg",
+    "/tmp/wcg-bench/heavy/repo-2",
+    "/tmp/wcg-bench/heavy/repo-2/cmd",
+    "/tmp/wcg-bench/heavy/repo-3",
+    "/tmp/wcg-bench/heavy/repo-4"
+  ],
+  "git_repos": [
+    "/tmp/wcg-bench/heavy/repo-1",
+    "/tmp/wcg-bench/heavy/repo-2",
+    "/tmp/wcg-bench/heavy/repo-3",
+    "/tmp/wcg-bench/heavy/repo-4"
+  ],
+  "containers": [
+    "wcg-heavy-web1-1",
+    "wcg-heavy-web2-1",
+    "wcg-heavy-web3-1",
+    "wcg-heavy-cache1-1",
+    "wcg-heavy-cache2-1",
+    "wcg-heavy-cache3-1",
+    "wcg-heavy-db1-1",
+    "wcg-heavy-db2-1"
+  ]
+}

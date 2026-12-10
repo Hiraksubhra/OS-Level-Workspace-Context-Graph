@@ -1,0 +1,43 @@
+{
+  "name": "wcg-vscode",
+  "displayName": "Workspace Context Graph (wcg)",
+  "description": "Publishes open files and cursor positions to the wcg IPC socket and restores them on workspace switch.",
+  "version": "0.1.0",
+  "publisher": "wcg",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "wcg.syncEditorState",
+        "title": "WCG: Sync Editor State Now"
+      }
+    ],
+    "configuration": {
+      "title": "Workspace Context Graph",
+      "properties": {
+        "wcg.socketPath": {
+          "type": "string",
+          "default": "",
+          "description": "Override path to the wcg Unix domain socket."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

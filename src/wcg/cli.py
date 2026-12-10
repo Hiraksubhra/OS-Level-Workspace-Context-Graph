@@ -6,11 +6,14 @@ import argparse
 import dataclasses
 import json
 import pathlib
+import signal
 import sys
+import threading
 from collections.abc import Sequence
 
 from wcg import __version__
 from wcg.config import WcgConfig
+from wcg.daemon import WcgDaemon
 from wcg.engine import WorkspaceEngine
 from wcg.errors import WcgError
 
@@ -95,6 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="Output events as JSON.",
     )
+
+    subparsers.add_parser("daemon", help="Run the background IPC server for editor adapters.")
 
     return parser
 
@@ -184,6 +189,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"{ev.ts} [{ev.status}] {ev.operation} ws={ws_label} "
                         f"{ev.latency_ms:.1f}ms warnings={len(ev.warnings)}"
                     )
+            return EXIT_OK
+
+        if args.command == "daemon":
+            stop_ev = threading.Event()
+
+            def _handle_sig(_signum: int, _frame: object) -> None:
+                stop_ev.set()
+
+            signal.signal(signal.SIGINT, _handle_sig)
+            if hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, _handle_sig)
+
+            with WcgDaemon(config):
+                print(f"wcg daemon listening on {config.socket_path}", flush=True)
+                stop_ev.wait()
             return EXIT_OK
     except WcgError as exc:
         print(f"error: {exc}", file=sys.stderr)

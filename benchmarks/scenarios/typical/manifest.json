@@ -1,0 +1,18 @@
+{
+  "scenario": "typical",
+  "base_dir": "/tmp/wcg-bench/typical",
+  "terminals": [
+    "/tmp/wcg-bench/typical/repo-api",
+    "/tmp/wcg-bench/typical/repo-api/services",
+    "/tmp/wcg-bench/typical/repo-web"
+  ],
+  "git_repos": [
+    "/tmp/wcg-bench/typical/repo-api",
+    "/tmp/wcg-bench/typical/repo-web"
+  ],
+  "containers": [
+    "wcg-typical-web-1",
+    "wcg-typical-db-1",
+    "wcg-typical-cache-1"
+  ]
+}

@@ -1,0 +1,2 @@
+# No containers in the small scenario.
+services: {}

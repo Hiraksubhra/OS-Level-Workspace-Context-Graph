@@ -1,0 +1,11 @@
+{
+  "scenario": "small",
+  "base_dir": "/tmp/wcg-bench/small",
+  "terminals": [
+    "/tmp/wcg-bench/small/repo-1"
+  ],
+  "git_repos": [
+    "/tmp/wcg-bench/small/repo-1"
+  ],
+  "containers": []
+}

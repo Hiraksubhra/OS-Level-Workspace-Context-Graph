@@ -18,14 +18,24 @@ from wcg.audit.events import (
 )
 from wcg.audit.sinks import AuditLogger, SqliteAuditSink
 from wcg.capture.base import Collector, run_collector
+from wcg.capture.browser import BrowserCollector
 from wcg.capture.containers import ContainerCollector
+from wcg.capture.editor import EditorCollector
 from wcg.capture.git_state import GitCollector
 from wcg.capture.terminal import TerminalCollector
 from wcg.config import WcgConfig
 from wcg.errors import PartialRestoreWarning, RestoreError, WcgError
 from wcg.ipc.client import IpcClient
-from wcg.models import ContainerState, TerminalState, WorkspaceSnapshot
+from wcg.models import (
+    BrowserState,
+    ContainerState,
+    EditorState,
+    TerminalState,
+    WorkspaceSnapshot,
+)
+from wcg.restore.browser import BrowserRestorer
 from wcg.restore.containers import ContainerRestorer
+from wcg.restore.editor import EditorRestorer
 from wcg.restore.git_state import GitRestorer
 from wcg.restore.planner import RestorePlan, RestorePlanner
 from wcg.restore.terminal import TerminalRestorer
@@ -80,10 +90,14 @@ class WorkspaceEngine:
         *,
         terminal_collector: Collector[list[TerminalState]] | None = None,
         container_collector: Collector[list[ContainerState]] | None = None,
+        editor_collector: Collector[list[EditorState]] | None = None,
+        browser_collector: Collector[list[BrowserState]] | None = None,
         planner: RestorePlanner | None = None,
         container_restorer: ContainerRestorer | None = None,
         git_restorer: GitRestorer | None = None,
         terminal_restorer: TerminalRestorer | None = None,
+        editor_restorer: EditorRestorer | None = None,
+        browser_restorer: BrowserRestorer | None = None,
         audit_enabled: bool = True,
         audit_logger: AuditLogger | None = None,
         history_paths: Sequence[pathlib.Path] | None = None,
@@ -102,10 +116,24 @@ class WorkspaceEngine:
         self._container_collector: Collector[list[ContainerState]] = (
             container_collector or ContainerCollector()
         )
+        self._editor_collector: Collector[list[EditorState]] = (
+            editor_collector
+            or EditorCollector(
+                socket_path=self.config.socket_path,
+                state_file=self.config.socket_path.parent / "editor_state.json",
+            )
+        )
+        self._browser_collector: Collector[list[BrowserState]] = (
+            browser_collector or BrowserCollector()
+        )
         self._planner = planner or RestorePlanner()
         self._container_restorer = container_restorer or ContainerRestorer()
         self._git_restorer = git_restorer or GitRestorer()
         self._terminal_restorer = terminal_restorer or TerminalRestorer()
+        self._editor_restorer = editor_restorer or EditorRestorer(
+            socket_path=self.config.socket_path
+        )
+        self._browser_restorer = browser_restorer or BrowserRestorer()
         self._history_paths = list(history_paths) if history_paths is not None else None
 
     def snapshot(
@@ -114,6 +142,7 @@ class WorkspaceEngine:
         *,
         extra_cwds: Sequence[pathlib.Path | str] = (),
         include_docker: bool = True,
+        include_adapters: bool = True,
         include_cwd_fallback: bool = True,
         set_active: bool = True,
     ) -> SnapshotResult:
@@ -138,11 +167,21 @@ class WorkspaceEngine:
                 with timer.stage("containers"):
                     containers = run_collector(self._container_collector, collected_warnings) or []
 
+            editors: list[EditorState] = []
+            browsers: list[BrowserState] = []
+            if include_adapters:
+                with timer.stage("editor"):
+                    editors = run_collector(self._editor_collector, collected_warnings) or []
+                with timer.stage("browser"):
+                    browsers = run_collector(self._browser_collector, collected_warnings) or []
+
             snap = WorkspaceSnapshot(
                 workspace=workspace,
                 terminals=terminals,
                 git_repos=git_repos,
                 containers=containers,
+                editors=editors,
+                browsers=browsers,
                 warnings=collected_warnings,
             )
             with timer.stage("store"):
@@ -192,6 +231,7 @@ class WorkspaceEngine:
         version: int | None = None,
         include_docker: bool = True,
         restore_terminals: bool = True,
+        restore_adapters: bool = True,
     ) -> SwitchResult:
         """Restore a stored workspace snapshot, hibernating outgoing containers first."""
         timer = StageTimer()
@@ -257,6 +297,16 @@ class WorkspaceEngine:
                 with timer.stage("terminals"):
                     t_res = self._terminal_restorer.apply(plan.actions)
                     all_warnings.extend(t_res.warnings)
+
+            if restore_adapters:
+                if target.editors:
+                    with timer.stage("editor"):
+                        e_res = self._editor_restorer.apply(plan.actions)
+                        all_warnings.extend(e_res.warnings)
+                if target.browsers:
+                    with timer.stage("browser"):
+                        b_res = self._browser_restorer.apply(plan.actions)
+                        all_warnings.extend(b_res.warnings)
 
             with timer.stage("store"):
                 self.repo.set_active_workspace(workspace)
