@@ -62,6 +62,11 @@ def test_browser_collector_filters_page_http_tabs() -> None:
 
 
 def test_editor_and_browser_restorers_invoke_openers(tmp_path: pathlib.Path) -> None:
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    file_a = ws_dir / "a.py"
+    file_a.write_text("print('hi')\n", encoding="utf-8")
+
     opened_editor: list[tuple[list[str], list[dict[str, object]]]] = []
     ed_res = EditorRestorer(
         socket_path=tmp_path / "missing.sock",
@@ -73,14 +78,35 @@ def test_editor_and_browser_restorers_invoke_openers(tmp_path: pathlib.Path) -> 
                 target="vscode",
                 stage="editor",
                 detail={
-                    "workspace_folders": ["/tmp/ws"],
-                    "open_files": [{"path": "/tmp/ws/a.py", "line": 5, "column": 2}],
+                    "workspace_folders": [str(ws_dir)],
+                    "open_files": [{"path": str(file_a), "line": 5, "column": 2}],
                 },
             )
         ]
     )
     assert ed_res.restored == ["vscode"]
-    assert opened_editor[0][0] == ["/tmp/ws"]
+    assert opened_editor[0][0] == [str(ws_dir)]
+
+    # Missing editor paths report explicit missing warnings rather than launcher errors.
+    missing_res = EditorRestorer(
+        socket_path=tmp_path / "missing.sock",
+        opener=lambda _folders, _files: False,
+    ).apply(
+        [
+            RestoreAction(
+                kind=ACTION_OPEN_EDITOR,
+                target="vscode",
+                stage="editor",
+                detail={
+                    "workspace_folders": [str(tmp_path / "gone_dir")],
+                    "open_files": [{"path": str(tmp_path / "gone.py"), "line": 1, "column": 1}],
+                },
+            )
+        ]
+    )
+    assert missing_res.restored == []
+    assert any("Editor workspace folder missing" in w for w in missing_res.warnings)
+    assert any("Editor file missing" in w for w in missing_res.warnings)
 
     opened_urls: list[str] = []
     br_res = BrowserRestorer(opener=lambda urls: opened_urls.extend(urls) or True).apply(
@@ -107,9 +133,15 @@ def test_editor_and_browser_restorers_invoke_openers(tmp_path: pathlib.Path) -> 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX unavailable")
 def test_daemon_roundtrip_editor_push_and_restore() -> None:
     with tempfile.TemporaryDirectory(prefix="wcg-d-") as tmp_dir:
-        sock = pathlib.Path(tmp_dir) / "wcg.sock"
-        state_file = pathlib.Path(tmp_dir) / "editor_state.json"
-        cfg = WcgConfig(db_path=pathlib.Path(tmp_dir) / "wcg.db", socket_path=sock)
+        tmp_path = pathlib.Path(tmp_dir)
+        demo_dir = tmp_path / "demo"
+        demo_dir.mkdir()
+        demo_file = demo_dir / "app.py"
+        demo_file.write_text("x = 1\n", encoding="utf-8")
+
+        sock = tmp_path / "wcg.sock"
+        state_file = tmp_path / "editor_state.json"
+        cfg = WcgConfig(db_path=tmp_path / "wcg.db", socket_path=sock)
 
         with WcgDaemon(cfg, editor_state_file=state_file):
             client = IpcClient(sock)
@@ -119,8 +151,8 @@ def test_daemon_roundtrip_editor_push_and_restore() -> None:
                     "editors": [
                         {
                             "editor": "vscode",
-                            "workspace_folders": ["/work/demo"],
-                            "open_files": [{"path": "/work/demo/app.py", "line": 3, "column": 1}],
+                            "workspace_folders": [str(demo_dir)],
+                            "open_files": [{"path": str(demo_file), "line": 3, "column": 1}],
                         }
                     ]
                 },
@@ -129,22 +161,34 @@ def test_daemon_roundtrip_editor_push_and_restore() -> None:
 
             editors = EditorCollector(socket_path=sock, state_file=state_file).collect()
             assert len(editors) == 1
-            assert editors[0].workspace_folders == ["/work/demo"]
+            assert editors[0].workspace_folders == [str(demo_dir)]
 
-            ed_res = EditorRestorer(socket_path=sock).apply(
-                [
-                    RestoreAction(
-                        kind=ACTION_OPEN_EDITOR,
-                        target="vscode",
-                        stage="editor",
-                        detail={
-                            "workspace_folders": ["/work/demo"],
-                            "open_files": [{"path": "/work/demo/app.py", "line": 3, "column": 1}],
-                        },
-                    )
-                ]
+            action = RestoreAction(
+                kind=ACTION_OPEN_EDITOR,
+                target="vscode",
+                stage="editor",
+                detail={
+                    "workspace_folders": [str(demo_dir)],
+                    "open_files": [{"path": str(demo_file), "line": 3, "column": 1}],
+                },
             )
-            assert ed_res.restored == ["vscode"]
+
+            # Without an active extension poll heartbeat, EditorRestorer falls back to opener.
+            fallback_opened: list[str] = []
+            fb_res = EditorRestorer(
+                socket_path=sock,
+                opener=lambda folders, _files: fallback_opened.extend(folders) or True,
+            ).apply([action])
+            assert fb_res.restored == ["vscode"]
+            assert fallback_opened == [str(demo_dir)]
+
+            # Once the extension polls, EditorRestorer delivers via IPC instead of launching.
+            assert client.request("editor.poll_restore").ok is True
+            ipc_res = EditorRestorer(
+                socket_path=sock,
+                opener=lambda _folders, _files: pytest.fail("unexpected fallback"),
+            ).apply([action])
+            assert ipc_res.restored == ["vscode"]
             polled = client.request("editor.poll_restore")
             assert polled.ok is True
-            assert polled.payload["open_files"][0]["path"] == "/work/demo/app.py"
+            assert polled.payload["open_files"][0]["path"] == str(demo_file)

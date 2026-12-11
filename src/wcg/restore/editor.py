@@ -85,13 +85,31 @@ class EditorRestorer:
             raw_files = action.detail.get("open_files", [])
             files = [dict(f) for f in raw_files if isinstance(f, dict)]
 
-            # Try live IPC daemon first if an editor extension is listening.
+            existing_folders = [f for f in folders if pathlib.Path(f).is_dir()]
+            for missing_folder in folders:
+                if missing_folder not in existing_folders:
+                    result.warnings.append(
+                        f"Editor workspace folder missing: '{missing_folder}'"
+                    )
+
+            existing_files: list[dict[str, Any]] = []
+            for entry in files:
+                fpath = str(entry.get("path", ""))
+                if fpath and pathlib.Path(fpath).is_file():
+                    existing_files.append(entry)
+                elif fpath:
+                    result.warnings.append(f"Editor file missing: '{fpath}'")
+
+            if not existing_folders and not existing_files:
+                continue
+
+            # Try live IPC daemon first if an editor extension is actively polling.
             try:
                 resp = IpcClient(self._socket_path, timeout_s=0.5).request(
                     "editor.restore",
                     {
-                        "workspace_folders": folders,
-                        "open_files": files,
+                        "workspace_folders": existing_folders,
+                        "open_files": existing_files,
                         "active_file": action.detail.get("active_file"),
                     },
                 )
@@ -102,7 +120,7 @@ class EditorRestorer:
                 pass
 
             try:
-                if self._opener(folders, files):
+                if self._opener(existing_folders, existing_files):
                     result.restored.append(action.target)
                 else:
                     result.warnings.append(
