@@ -6,7 +6,7 @@ import dataclasses
 import json
 
 from wcg.errors import StoreError
-from wcg.models import WorkspaceSnapshot, utc_now_iso
+from wcg.models import WorkspaceScope, WorkspaceSnapshot, utc_now_iso
 from wcg.store.db import Database
 
 
@@ -292,3 +292,42 @@ class SnapshotRepository:
                 (workspace,),
             )
             return cursor.rowcount > 0
+
+    def get_scope(self, workspace: str) -> WorkspaceScope | None:
+        """Load the saved capture scope for `workspace`, or `None` if unknown."""
+        with self.db.read_transaction() as conn:
+            row = conn.execute(
+                "SELECT scope_json FROM workspaces WHERE name = ?",
+                (workspace,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            return WorkspaceScope.from_json(str(row["scope_json"]))
+        except ValueError as exc:
+            raise StoreError(f"Corrupt scope payload for '{workspace}': {exc}") from exc
+
+    def set_scope(self, workspace: str, scope: WorkspaceScope) -> None:
+        """Save capture scope for `workspace`, creating the workspace row if needed."""
+        if not workspace.strip():
+            raise StoreError("Workspace name must not be empty")
+        now = utc_now_iso()
+        scope_json = scope.to_json()
+        with self.db.write_transaction() as conn:
+            existing = conn.execute(
+                "SELECT name FROM workspaces WHERE name = ?",
+                (workspace,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO workspaces (name, created_at, updated_at, active, scope_json)
+                    VALUES (?, ?, ?, 0, ?)
+                    """,
+                    (workspace, now, now, scope_json),
+                )
+            else:
+                conn.execute(
+                    "UPDATE workspaces SET scope_json = ?, updated_at = ? WHERE name = ?",
+                    (scope_json, now, workspace),
+                )

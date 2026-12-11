@@ -69,7 +69,7 @@ def _require_mapping_list(data: Mapping[str, Any], key: str) -> list[Mapping[str
     return list(val)
 
 
-def _is_subpath(child: str, parent: str) -> bool:
+def is_subpath(child: str, parent: str) -> bool:
     """Check whether `child` is equal to or nested inside `parent`."""
     if not child or not parent:
         return False
@@ -83,6 +83,9 @@ def _is_subpath(child: str, parent: str) -> bool:
         return c_path == p_path or c_path.is_relative_to(p_path)
     except ValueError:
         return False
+
+
+_is_subpath = is_subpath
 
 
 @dataclasses.dataclass(slots=True)
@@ -559,3 +562,85 @@ class WorkspaceSnapshot:
             edges.append(GraphEdge(src_key=ws_key, dst_key=key, edge_type="owns"))
 
         return nodes, edges
+
+
+@dataclasses.dataclass(slots=True)
+class WorkspaceScope:
+    """Optional capture filters scoping a workspace to specific paths, projects, and URLs."""
+
+    roots: list[str] = dataclasses.field(default_factory=list)
+    compose_projects: list[str] = dataclasses.field(default_factory=list)
+    url_allow: list[str] = dataclasses.field(default_factory=list)
+    url_deny: list[str] = dataclasses.field(default_factory=list)
+    exclude_home: bool = False
+
+    @property
+    def is_empty(self) -> bool:
+        """Return True if no scope filters are configured."""
+        return (
+            not self.roots
+            and not self.compose_projects
+            and not self.url_allow
+            and not self.url_deny
+            and not self.exclude_home
+        )
+
+    def merged_with(self, override: WorkspaceScope | None) -> WorkspaceScope:
+        """Return a scope combining `self` with non-empty fields from `override`."""
+        if override is None:
+            return WorkspaceScope(
+                roots=list(self.roots),
+                compose_projects=list(self.compose_projects),
+                url_allow=list(self.url_allow),
+                url_deny=list(self.url_deny),
+                exclude_home=self.exclude_home,
+            )
+        return WorkspaceScope(
+            roots=list(override.roots) if override.roots else list(self.roots),
+            compose_projects=(
+                list(override.compose_projects)
+                if override.compose_projects
+                else list(self.compose_projects)
+            ),
+            url_allow=list(override.url_allow) if override.url_allow else list(self.url_allow),
+            url_deny=list(override.url_deny) if override.url_deny else list(self.url_deny),
+            exclude_home=self.exclude_home or override.exclude_home,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize scope to a JSON-compatible dictionary."""
+        return {
+            "roots": list(self.roots),
+            "compose_projects": list(self.compose_projects),
+            "url_allow": list(self.url_allow),
+            "url_deny": list(self.url_deny),
+            "exclude_home": self.exclude_home,
+        }
+
+    def to_json(self) -> str:
+        """Serialize scope to compact JSON."""
+        return json.dumps(self.to_dict(), sort_keys=True)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WorkspaceScope:
+        """Deserialize and validate a `WorkspaceScope` dictionary."""
+        return cls(
+            roots=_require_str_list(data, "roots"),
+            compose_projects=_require_str_list(data, "compose_projects"),
+            url_allow=_require_str_list(data, "url_allow"),
+            url_deny=_require_str_list(data, "url_deny"),
+            exclude_home=_require_bool(data, "exclude_home", False),
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> WorkspaceScope:
+        """Deserialize and validate a `WorkspaceScope` JSON string."""
+        if not raw.strip():
+            return cls()
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid scope JSON: {exc}") from exc
+        if not isinstance(parsed, Mapping):
+            raise ValueError("Scope JSON must decode to a JSON object")
+        return cls.from_dict(parsed)

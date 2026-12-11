@@ -160,7 +160,16 @@ class ContainerCollector:
         try:
             client = self.client_factory()
             raw_containers = client.containers.list(all=self.include_exited)
-            states = [container_to_state(c) for c in raw_containers]
+            states = []
+            for raw in raw_containers:
+                attrs = raw.attrs if isinstance(raw.attrs, Mapping) else {}
+                cfg = attrs.get("Config")
+                labels = cfg.get("Labels") if isinstance(cfg, Mapping) else None
+                if isinstance(labels, Mapping) and str(labels.get("wcg.ignore", "")).lower() == (
+                    "true"
+                ):
+                    continue
+                states.append(container_to_state(raw))
         except DockerException as exc:
             raise CaptureError(self.name, f"Docker error: {exc}") from exc
         except Exception as exc:

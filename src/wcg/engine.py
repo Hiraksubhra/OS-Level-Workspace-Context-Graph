@@ -22,6 +22,13 @@ from wcg.capture.browser import BrowserCollector
 from wcg.capture.containers import ContainerCollector
 from wcg.capture.editor import EditorCollector
 from wcg.capture.git_state import GitCollector
+from wcg.capture.scope import (
+    filter_browsers,
+    filter_containers,
+    filter_editors,
+    filter_git_repos,
+    filter_terminals,
+)
 from wcg.capture.terminal import TerminalCollector
 from wcg.config import WcgConfig
 from wcg.errors import PartialRestoreWarning, RestoreError, WcgError
@@ -31,6 +38,7 @@ from wcg.models import (
     ContainerState,
     EditorState,
     TerminalState,
+    WorkspaceScope,
     WorkspaceSnapshot,
 )
 from wcg.restore.browser import BrowserRestorer
@@ -145,35 +153,45 @@ class WorkspaceEngine:
         include_adapters: bool = True,
         include_cwd_fallback: bool = True,
         set_active: bool = True,
+        scope: WorkspaceScope | None = None,
+        save_scope: bool = False,
     ) -> SnapshotResult:
         """Capture current workspace state and persist a new snapshot version."""
         timer = StageTimer()
         collected_warnings: list[str] = []
         t0 = time.perf_counter_ns()
+        stored_scope = self.repo.get_scope(workspace) or WorkspaceScope()
+        effective_scope = stored_scope.merged_with(scope)
 
         try:
             with timer.stage("terminals"):
                 terminals = run_collector(self._terminal_collector, collected_warnings) or []
+                terminals = filter_terminals(terminals, effective_scope)
 
             with timer.stage("git"):
                 git_paths: list[pathlib.Path | str] = [t.cwd for t in terminals if t.cwd]
                 git_paths.extend(extra_cwds)
+                git_paths.extend(effective_scope.roots)
                 if not git_paths and include_cwd_fallback:
                     git_paths.append(pathlib.Path.cwd())
                 git_repos = run_collector(GitCollector(git_paths), collected_warnings) or []
+                git_repos = filter_git_repos(git_repos, effective_scope)
 
             containers: list[ContainerState] = []
             if include_docker:
                 with timer.stage("containers"):
                     containers = run_collector(self._container_collector, collected_warnings) or []
+                    containers = filter_containers(containers, effective_scope)
 
             editors: list[EditorState] = []
             browsers: list[BrowserState] = []
             if include_adapters:
                 with timer.stage("editor"):
                     editors = run_collector(self._editor_collector, collected_warnings) or []
+                    editors = filter_editors(editors, effective_scope)
                 with timer.stage("browser"):
                     browsers = run_collector(self._browser_collector, collected_warnings) or []
+                    browsers = filter_browsers(browsers, effective_scope)
 
             snap = WorkspaceSnapshot(
                 workspace=workspace,
@@ -186,6 +204,8 @@ class WorkspaceEngine:
             )
             with timer.stage("store"):
                 persisted = self.repo.save_snapshot(snap, set_active=set_active)
+                if save_scope:
+                    self.repo.set_scope(workspace, effective_scope)
         except WcgError as exc:
             elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
             self.audit.emit(
@@ -379,3 +399,11 @@ class WorkspaceEngine:
     ) -> list[AuditEvent]:
         """Query stored audit events from SQLite."""
         return SqliteAuditSink(self.db).query(workspace=workspace, limit=limit)
+
+    def get_scope(self, workspace: str) -> WorkspaceScope | None:
+        """Return stored capture scope for `workspace`."""
+        return self.repo.get_scope(workspace)
+
+    def set_scope(self, workspace: str, scope: WorkspaceScope) -> None:
+        """Persist capture scope for `workspace`."""
+        self.repo.set_scope(workspace, scope)

@@ -16,10 +16,58 @@ from wcg.config import WcgConfig
 from wcg.daemon import WcgDaemon
 from wcg.engine import WorkspaceEngine
 from wcg.errors import WcgError
+from wcg.models import WorkspaceScope
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_PARTIAL = 2
+
+
+def _add_scope_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--root",
+        dest="roots",
+        action="append",
+        default=[],
+        help="Include only terminals, repos, and editors under this directory (repeatable).",
+    )
+    parser.add_argument(
+        "--project",
+        dest="projects",
+        action="append",
+        default=[],
+        help="Include only Docker containers from this Compose project (repeatable).",
+    )
+    parser.add_argument(
+        "--url-allow",
+        dest="url_allow",
+        action="append",
+        default=[],
+        help="Include only browser tabs matching this host/URL/glob (repeatable).",
+    )
+    parser.add_argument(
+        "--url-deny",
+        dest="url_deny",
+        action="append",
+        default=[],
+        help="Exclude browser tabs matching this host/URL/glob (repeatable).",
+    )
+    parser.add_argument(
+        "--exclude-home",
+        action="store_true",
+        help="Ignore shells whose working directory is directly at $HOME.",
+    )
+
+
+def _scope_from_args(args: argparse.Namespace) -> WorkspaceScope:
+    resolved_roots = [str(pathlib.Path(r).expanduser().resolve()) for r in args.roots]
+    return WorkspaceScope(
+        roots=resolved_roots,
+        compose_projects=list(args.projects),
+        url_allow=list(args.url_allow),
+        url_deny=list(args.url_deny),
+        exclude_home=bool(args.exclude_home),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -60,6 +108,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip Docker container capture.",
     )
+    snap.add_argument(
+        "--save-scope",
+        action="store_true",
+        help="Persist any passed scope filters for future snapshots of this workspace.",
+    )
+    _add_scope_arguments(snap)
 
     switch = subparsers.add_parser("switch", help="Switch to a stored workspace snapshot.")
     switch.add_argument("workspace", help="Name of the target workspace.")
@@ -101,6 +155,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("daemon", help="Run the background IPC server for editor adapters.")
 
+    scope_cmd = subparsers.add_parser(
+        "scope", help="Configure or inspect capture filters for a workspace."
+    )
+    scope_cmd.add_argument("workspace", help="Name of the workspace.")
+    scope_cmd.add_argument(
+        "--clear",
+        action="store_true",
+        help="Clear all saved capture filters for this workspace.",
+    )
+    scope_cmd.add_argument(
+        "--show",
+        action="store_true",
+        help="Display the saved capture filters for this workspace.",
+    )
+    _add_scope_arguments(scope_cmd)
+
     return parser
 
 
@@ -120,16 +190,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "snapshot":
+            scope_override = _scope_from_args(args)
             res = engine.snapshot(
                 args.workspace,
                 extra_cwds=args.cwd,
                 include_docker=not args.no_docker,
+                scope=None if scope_override.is_empty else scope_override,
+                save_scope=bool(args.save_scope),
             )
             snap = res.snapshot
+            tab_count = sum(
+                len(g.tabs) for b in snap.browsers for g in b.tab_groups
+            )
             print(
                 f"Saved snapshot '{snap.workspace}' v{snap.version} "
                 f"(terminals={len(snap.terminals)}, git={len(snap.git_repos)}, "
-                f"containers={len(snap.containers)}) in {res.total_ms:.1f} ms"
+                f"containers={len(snap.containers)}, editors={len(snap.editors)}, "
+                f"tabs={tab_count}) in {res.total_ms:.1f} ms"
             )
             for warn in snap.warnings:
                 print(f"warning: {warn}", file=sys.stderr)
@@ -204,6 +281,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             with WcgDaemon(config):
                 print(f"wcg daemon listening on {config.socket_path}", flush=True)
                 stop_ev.wait()
+            return EXIT_OK
+
+        if args.command == "scope":
+            if args.clear:
+                engine.set_scope(args.workspace, WorkspaceScope())
+                print(f"Cleared capture scope for '{args.workspace}'.")
+                return EXIT_OK
+
+            incoming = _scope_from_args(args)
+            if args.show or incoming.is_empty:
+                current = engine.get_scope(args.workspace) or WorkspaceScope()
+                print(json.dumps(current.to_dict(), indent=2))
+                return EXIT_OK
+
+            engine.set_scope(args.workspace, incoming)
+            print(f"Saved capture scope for '{args.workspace}':")
+            print(json.dumps(incoming.to_dict(), indent=2))
             return EXIT_OK
     except WcgError as exc:
         print(f"error: {exc}", file=sys.stderr)
